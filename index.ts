@@ -6,6 +6,7 @@
 // Uses the Herdr socket API directly (no ANSI OSC, no shell commands, no
 // dependency on the official herdr-agent-state.ts extension).
 
+import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -21,6 +22,7 @@ const TAB_LIST_TIMEOUT_MS = 1000;
 const MODEL_TIMEOUT_MS = 30000;
 const TITLE_MAX_TOKENS = 256;
 const TITLE_MAX_CHARS = 80;
+const TITLE_MAX_WORDS = 3;
 const PROMPT_MAX_CHARS = 16000;
 const HISTORY_MAX_CHARS = 40000;
 const MANUAL_TITLE_MAX_CHARS = 120;
@@ -29,7 +31,7 @@ const TITLE_SYSTEM_PROMPT = [
 	"You create short tab titles for coding-assistant sessions.",
 	"Return only the title: no quotes, markdown, explanation, or trailing punctuation.",
 	"Use the same language as the user's request or conversation.",
-	"Make it about 3 to 6 words and describe the task or topic.",
+	"Make it at most 3 words (never more than 3) and describe the task or topic.",
 ].join(" ");
 
 type HerdrTabInfo = {
@@ -83,6 +85,80 @@ function errorMessage(error: unknown): string {
 
 function toError(error: unknown): Error {
 	return error instanceof Error ? error : new Error(String(error));
+}
+
+function autoTitlesStatePath(): string {
+	const override = process.env.HERDR_TAB_TITLE_STATE_FILE;
+	if (override) {
+		return override;
+	}
+	const xdgStateHome = process.env.XDG_STATE_HOME;
+	const baseDir =
+		xdgStateHome && path.isAbsolute(xdgStateHome)
+			? xdgStateHome
+			: path.join(os.homedir(), ".local", "state");
+	return path.join(baseDir, "herdr-tab-title", "auto-titles.json");
+}
+
+function readAutoTitles(): Record<string, string> {
+	try {
+		const file = autoTitlesStatePath();
+		if (!fs.existsSync(file)) {
+			return {};
+		}
+		const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+		const titles =
+			parsed && typeof parsed === "object" && parsed.titles
+				? parsed.titles
+				: parsed;
+		if (!titles || typeof titles !== "object") {
+			return {};
+		}
+		const result: Record<string, string> = {};
+		for (const [key, value] of Object.entries(titles)) {
+			if (typeof value === "string" && value) {
+				result[key] = value;
+			}
+		}
+		return result;
+	} catch (error) {
+		debugLog("could not read auto-title state", error);
+		return {};
+	}
+}
+
+function writeAutoTitles(titles: Record<string, string>): void {
+	try {
+		const file = autoTitlesStatePath();
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		const temp = `${file}.${process.pid}.tmp`;
+		fs.writeFileSync(
+			temp,
+			`${JSON.stringify({ version: 1, titles }, null, 2)}\n`,
+		);
+		fs.renameSync(temp, file);
+	} catch (error) {
+		debugLog("could not write auto-title state", error);
+	}
+}
+
+function getRememberedAutoTitle(stateKey: string): string | undefined {
+	return readAutoTitles()[stateKey];
+}
+
+function rememberAutoTitle(stateKey: string, title: string): void {
+	const titles = readAutoTitles();
+	titles[stateKey] = title;
+	writeAutoTitles(titles);
+}
+
+function forgetAutoTitle(stateKey: string): void {
+	const titles = readAutoTitles();
+	if (!(stateKey in titles)) {
+		return;
+	}
+	delete titles[stateKey];
+	writeAutoTitles(titles);
 }
 
 function notify(
@@ -291,6 +367,7 @@ function findTabInfo(value: any): HerdrTabInfo | undefined {
 }
 
 class HerdrClient {
+	readonly stateKey: string;
 	private readonly endpoint: string;
 	private readonly tabId: string;
 	private requestSeq = 0;
@@ -298,6 +375,7 @@ class HerdrClient {
 	constructor(socketPath: string, tabId: string) {
 		this.endpoint = formatSocketEndpoint(socketPath);
 		this.tabId = tabId;
+		this.stateKey = `tab:${tabId}`;
 	}
 
 	private request(
@@ -545,6 +623,7 @@ class HerdrClient {
 }
 
 type TabBackend = {
+	readonly stateKey: string;
 	getTab(signal?: AbortSignal): Promise<HerdrTabInfo>;
 	isUnnamedTab(
 		tab: HerdrTabInfo,
@@ -560,6 +639,7 @@ type TabBackend = {
  * - herdr-app control socket lists spaces/tabs and runs `tab.rename`.
  */
 class HerdrAppClient implements TabBackend {
+	readonly stateKey: string;
 	private readonly coreSocketPath: string;
 	private readonly terminalId: string;
 	private readonly appSocketPath: string;
@@ -568,6 +648,7 @@ class HerdrAppClient implements TabBackend {
 	constructor(coreSocketPath: string, terminalId: string) {
 		this.coreSocketPath = coreSocketPath;
 		this.terminalId = terminalId;
+		this.stateKey = `hc:${terminalId}`;
 		const appHome =
 			process.env.HERDR_APP_HOME ||
 			path.join(os.homedir(), ".config", "herdr-app");
@@ -765,6 +846,17 @@ function truncateCodePoints(text: string, maxChars: number): string {
 	return points.slice(0, maxChars).join("");
 }
 
+function limitTitleWords(
+	title: string,
+	maxWords: number = TITLE_MAX_WORDS,
+): string {
+	const words = title.match(/\S+/g);
+	if (!words || words.length <= maxWords) {
+		return title;
+	}
+	return words.slice(0, maxWords).join(" ");
+}
+
 function cleanGeneratedTitle(raw: string): string {
 	let text = raw.trim();
 	text = text.replace(/^```[^\n]*\n?/, "").replace(/\n?```$/, "").trim();
@@ -801,6 +893,7 @@ function cleanGeneratedTitle(raw: string): string {
 	}
 
 	title = title.replace(/[.!?,;:…]+$/g, "").trim();
+	title = limitTitleWords(title);
 
 	if (title.length > TITLE_MAX_CHARS) {
 		title = truncateCodePoints(title, TITLE_MAX_CHARS).trim();
@@ -814,6 +907,7 @@ function normalizeManualTitle(raw: string): string {
 		.replace(/[\u0000-\u001f\u007f]+/g, " ")
 		.replace(/\s+/g, " ")
 		.trim();
+	title = limitTitleWords(title);
 	if (title.length > MANUAL_TITLE_MAX_CHARS) {
 		title = truncateCodePoints(title, MANUAL_TITLE_MAX_CHARS).trim();
 	}
@@ -1256,6 +1350,14 @@ export default function herdrTabTitleExtension(pi: ExtensionAPI): void {
 		autoTitleHandled = true;
 	});
 
+	const isOwnAutoTitle = (tab: HerdrTabInfo): boolean => {
+		const label = typeof tab.label === "string" ? tab.label : undefined;
+		if (!label) {
+			return false;
+		}
+		return getRememberedAutoTitle(client.stateKey) === label;
+	};
+
 	const autoRename = async (
 		op: Operation,
 		ctx: ExtensionContext,
@@ -1270,8 +1372,13 @@ export default function herdrTabTitleExtension(pi: ExtensionAPI): void {
 				return;
 			}
 			if (!(await client.isUnnamedTab(before, op.signal))) {
-				debugLog("tab already has a custom name; skipping auto-title");
-				return;
+				if (!isOwnAutoTitle(before)) {
+					debugLog(
+						"tab already has a custom name; skipping auto-title",
+					);
+					return;
+				}
+				debugLog("replacing previous auto-title");
 			}
 			if (!isCurrentOperation(op) || manualTitleSet) {
 				return;
@@ -1295,15 +1402,18 @@ export default function herdrTabTitleExtension(pi: ExtensionAPI): void {
 					return;
 				}
 				if (!(await client.isUnnamedTab(latest, op.signal))) {
-					debugLog(
-						"tab was named while generating; skipping auto-title",
-					);
-					return;
+					if (!isOwnAutoTitle(latest)) {
+						debugLog(
+							"tab was named while generating; skipping auto-title",
+						);
+						return;
+					}
 				}
 				if (!isCurrentOperation(op) || manualTitleSet) {
 					return;
 				}
 				await client.renameTab(title, op.signal);
+				rememberAutoTitle(client.stateKey, title);
 				debugLog("auto-renamed tab", title);
 			});
 		} catch (error) {
@@ -1363,6 +1473,7 @@ export default function herdrTabTitleExtension(pi: ExtensionAPI): void {
 					return;
 				}
 				await client.renameTab(title, op.signal);
+				rememberAutoTitle(client.stateKey, title);
 			});
 			if (!isCurrentOperation(op)) {
 				return;
@@ -1410,6 +1521,7 @@ export default function herdrTabTitleExtension(pi: ExtensionAPI): void {
 							return;
 						}
 						await client.renameTab(title, op.signal);
+						forgetAutoTitle(client.stateKey);
 					});
 					if (isCurrentOperation(op)) {
 						notify(

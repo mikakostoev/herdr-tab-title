@@ -471,10 +471,12 @@ const ENV_KEYS = [
 	"HC_TERMINAL_ID",
 	"HC_TERMINAL_SOCKET",
 	"HERDR_APP_HOME",
+	"HERDR_TAB_TITLE_STATE_FILE",
 ] as const;
 let savedEnv: Record<string, string | undefined> = {};
 let mock: MockServer | undefined;
 let extraCleanups: Array<() => Promise<void>> = [];
+let stateDir: string | undefined;
 
 beforeEach(() => {
 	savedEnv = {};
@@ -483,6 +485,11 @@ beforeEach(() => {
 		delete process.env[key];
 	}
 	extraCleanups = [];
+	stateDir = fs.mkdtempSync(path.join("/tmp", "herdr-tab-title-state-"));
+	process.env.HERDR_TAB_TITLE_STATE_FILE = path.join(
+		stateDir,
+		"auto-titles.json",
+	);
 });
 
 afterEach(async () => {
@@ -501,6 +508,10 @@ afterEach(async () => {
 		await cleanup();
 	}
 	extraCleanups = [];
+	if (stateDir) {
+		fs.rmSync(stateDir, { recursive: true, force: true });
+		stateDir = undefined;
+	}
 });
 
 function activateHerdr(server: MockServer): void {
@@ -1092,7 +1103,7 @@ describe("herdr-tab-title extension", () => {
 			ctx,
 		);
 		await waitFor(
-			() => app.spaces[0].tabs[0].name === "Fix herdr core tab",
+			() => app.spaces[0].tabs[0].name === "Fix herdr core",
 		);
 
 		expect(app.coreRequests.map((r) => r.method)).toContain(
@@ -1104,7 +1115,7 @@ describe("herdr-tab-title extension", () => {
 		);
 		expect(renameRequest?.args).toEqual({
 			id: "tab1",
-			name: "Fix herdr core tab",
+			name: "Fix herdr core",
 		});
 		expect(modelCalls[0].options.reasoning).toBe("minimal");
 	});
@@ -1262,5 +1273,131 @@ describe("herdr-tab-title extension", () => {
 			message: "Herdr tab renamed to: Ручной заголовок",
 			level: "info",
 		});
+	});
+
+	test("replaces its own auto-title on the first prompt after /new", async () => {
+		mock = await startMockHerdr();
+		activateHerdr(mock);
+
+		const first = makeFakePi();
+		extension(first.pi);
+		const firstCtx = makeCtx({ titleText: "Fix login flow" }).ctx;
+		await first.emit(
+			"before_agent_start",
+			{
+				type: "before_agent_start",
+				messageType: "user",
+				prompt: "Почини вход",
+			},
+			firstCtx,
+		);
+		await waitFor(() => mock!.tabs[0].label === "Fix login flow");
+		await first.emit(
+			"session_shutdown",
+			{ type: "session_shutdown", reason: "new" },
+			firstCtx,
+		);
+
+		// Pi reloads extensions on /new, so use a fresh extension instance.
+		const second = makeFakePi();
+		extension(second.pi);
+		const secondCtx = makeCtx({ titleText: "New task title" }).ctx;
+		await second.emit(
+			"session_start",
+			{
+				type: "session_start",
+				reason: "new",
+				previousSessionFile: "/tmp/old-session.jsonl",
+			},
+			secondCtx,
+		);
+		await second.emit(
+			"before_agent_start",
+			{
+				type: "before_agent_start",
+				messageType: "user",
+				prompt: "Новая задача",
+			},
+			secondCtx,
+		);
+		await waitFor(() => mock!.tabs[0].label === "New task title");
+	});
+
+	test("does not replace a manual /rename title after /new", async () => {
+		mock = await startMockHerdr();
+		activateHerdr(mock);
+
+		const first = makeFakePi();
+		extension(first.pi);
+		const firstCtx = makeCtx().ctx;
+		await first.emit(
+			"before_agent_start",
+			{
+				type: "before_agent_start",
+				messageType: "user",
+				prompt: "Начальная задача",
+			},
+			firstCtx,
+		);
+		await waitFor(() => mock!.tabs[0].label === "Fix login flow");
+		await first.commands
+			.get("rename")
+			.handler("Manual tab name", firstCtx);
+		expect(mock.tabs[0].label).toBe("Manual tab name");
+		await first.emit(
+			"session_shutdown",
+			{ type: "session_shutdown", reason: "new" },
+			firstCtx,
+		);
+
+		const second = makeFakePi();
+		extension(second.pi);
+		const { ctx: secondCtx, modelCalls } = makeCtx({
+			titleText: "Should not appear",
+		});
+		await second.emit(
+			"session_start",
+			{ type: "session_start", reason: "new" },
+			secondCtx,
+		);
+		await second.emit(
+			"before_agent_start",
+			{
+				type: "before_agent_start",
+				messageType: "user",
+				prompt: "Новая задача",
+			},
+			secondCtx,
+		);
+		await waitFor(() => mock!.requests.length >= 5);
+		await sleep(50);
+		expect(modelCalls).toHaveLength(0);
+		expect(mock.tabs[0].label).toBe("Manual tab name");
+	});
+
+	test("limits generated and manual titles to three words", async () => {
+		mock = await startMockHerdr();
+		activateHerdr(mock);
+
+		const fake = makeFakePi();
+		extension(fake.pi);
+		const { ctx } = makeCtx({
+			titleText: "one two three four five",
+		});
+		await fake.emit(
+			"before_agent_start",
+			{
+				type: "before_agent_start",
+				messageType: "user",
+				prompt: "Give me a long title",
+			},
+			ctx,
+		);
+		await waitFor(() => mock!.tabs[0].label === "one two three");
+
+		await fake.commands
+			.get("rename")
+			.handler("  alpha beta gamma delta  ", ctx);
+		expect(mock.tabs[0].label).toBe("alpha beta gamma");
 	});
 });
